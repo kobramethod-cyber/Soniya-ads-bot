@@ -1,0 +1,1385 @@
+import asyncio
+import sys
+
+# Force event loop creation for Python 3.14+ compatibility
+try:
+    loop = asyncio.get_event_loop()
+except RuntimeError:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+import os
+import logging
+from flask import Flask
+from pyrogram import Client, filters, idle
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InputMediaPhoto
+from pyrogram.errors import SessionPasswordNeeded, PhoneCodeInvalid, FloodWait, RPCError
+from pyrogram.raw.functions.messages import GetDialogs
+from pyrogram.raw.functions.account import UpdateProfile
+from pyrogram.raw.types import InputPeerEmpty
+from motor.motor_asyncio import AsyncIOMotorClient
+
+# Actual Bot API button colours are applied after Pyrogram sends/edits
+# the keyboard. Pyrogram's MTProto markup does not expose the style field.
+import json
+import urllib.request
+
+TelegramInlineKeyboardMarkup = InlineKeyboardMarkup
+BUTTON_COLOUR_SEQUENCE = ("success", "primary", "danger")
+
+class InlineKeyboardMarkup(TelegramInlineKeyboardMarkup):
+    def __init__(self, inline_keyboard):
+        super().__init__(inline_keyboard)
+        self._colour_rows = inline_keyboard
+
+
+def _styled_markup(markup):
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return None
+    rows = []
+    i = 0
+    for row in markup.inline_keyboard:
+        styled_row = []
+        for button in row:
+            data = {"text": button.text, "style": BUTTON_COLOUR_SEQUENCE[i % 3]}
+            i += 1
+            for key in ("callback_data", "url", "switch_inline_query", "switch_inline_query_current_chat", "callback_game", "pay"):
+                value = getattr(button, key, None)
+                if value is not None:
+                    data[key] = value
+            styled_row.append(data)
+        rows.append(styled_row)
+    return {"inline_keyboard": rows}
+
+
+async def _apply_button_colours(message, markup):
+    payload = _styled_markup(markup)
+    if not payload or not message:
+        return
+    def update():
+        body = json.dumps({"chat_id": message.chat.id, "message_id": message.id,
+                           "reply_markup": payload}).encode()
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
+            data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=12) as response:
+            return json.load(response)
+    try:
+        result = await asyncio.to_thread(update)
+        if not result.get("ok"):
+            logger.warning("Button styling not applied: %s", result.get("description"))
+    except Exception as exc:
+        logger.warning("Button styling unavailable (keyboard still works): %s", exc)
+
+
+def _install_coloured_buttons():
+    # Keep Pyrogram's original sending/editing and callback handling intact.
+    for method_name in ("reply", "reply_text", "reply_photo", "reply_video",
+                        "edit_text", "edit_caption", "edit_media", "edit_reply_markup"):
+        original = getattr(Message, method_name, None)
+        if original is None:
+            continue
+        def wrap(original_method):
+            async def coloured(self, *args, **kwargs):
+                markup = kwargs.get("reply_markup")
+                result = await original_method(self, *args, **kwargs)
+                if isinstance(markup, InlineKeyboardMarkup):
+                    await _apply_button_colours(result or self, markup)
+                return result
+            return coloured
+        setattr(Message, method_name, wrap(original))
+
+_install_coloured_buttons()
+
+# Enable logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
+
+# --- Configuration & Environment Variables ---
+API_ID = int(os.environ.get("API_ID", "123456"))
+API_HASH = os.environ.get("API_HASH", "your_api_hash")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "your_bot_token")
+MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority")
+
+# Fixed Admin ID (1936430807)
+PRIMARY_ADMIN_ID = 1936430807
+
+PORT = int(os.environ.get("PORT", "8080"))
+
+# Initialize Flask for Uptime
+app_flask = Flask(__name__)
+
+@app_flask.route('/')
+def home():
+    return "Ads Manager Bot is running smoothly!"
+
+def run_flask():
+    app_flask.run(host="0.0.0.0", port=PORT)
+
+# Initialize Bot Client
+bot = Client("ads_manager_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+
+# Initialize Database
+mongo_client = AsyncIOMotorClient(MONGO_URI)
+db = mongo_client["ads_manager_database"]
+users_col = db["users"]
+accounts_col = db["accounts"]
+ads_col = db["ads"]
+settings_col = db["settings"]
+forcesub_col = db["forcesub"]
+admins_col = db["admins"]
+welcome_col = db["welcome_msg"]
+welcomed_dms_col = db["welcomed_dms"]
+
+# Active running tasks dictionary
+active_workers = {}
+temp_sessions = {}
+admin_states = {}
+
+# Default Values
+DEFAULT_DASHBOARD_PIC = "https://telegra.ph/file/0b93892809e072d627c54.jpg"
+DEFAULT_DASHBOARD_TEXT = (
+    "─── **Powered by @adsmanage13_bot** ───\n\n"
+    "• **Hosted Accounts:** `{acc_count}/20`\n"
+    "• **Service:** `{service_status}`\n"
+    "• **Advertisement status:** `{ad_status}`\n"
+    "• **Interval:** `{interval} seconds`\n"
+    "• **Current plan:** `Free`"
+)
+
+# --- Helper Functions ---
+async def is_admin(user_id: int):
+    if user_id == PRIMARY_ADMIN_ID:
+        return True
+    admin = await admins_col.find_one({"user_id": user_id})
+    return bool(admin)
+
+async def check_forcesub(client, user_id):
+    try:
+        channels = await forcesub_col.find().to_list(length=100)
+        if not channels:
+            return []
+        
+        not_joined = []
+        for ch in channels:
+            ch_id = ch["channel"]
+            try:
+                member = await client.get_chat_member(ch_id, user_id)
+                if member.status in ["left", "kicked"]:
+                    not_joined.append(ch_id)
+            except Exception:
+                pass
+                
+        return not_joined
+    except Exception:
+        return []
+
+async def get_dashboard_config():
+    config = await settings_col.find_one({"type": "bot_config"})
+    pic = config.get("dashboard_pic", DEFAULT_DASHBOARD_PIC) if config else DEFAULT_DASHBOARD_PIC
+    text_template = config.get("dashboard_text", DEFAULT_DASHBOARD_TEXT) if config else DEFAULT_DASHBOARD_TEXT
+    return pic, text_template
+
+# --- /start Command & Welcome Feature ---
+@bot.on_message(filters.command("start") & filters.private)
+async def start_handler(client, message: Message):
+    user_id = message.from_user.id
+    first_name = message.from_user.first_name or "User"
+    username = message.from_user.username or ""
+    
+    user_exists = await users_col.find_one({"user_id": user_id})
+    
+    if not user_exists:
+        await users_col.insert_one({
+            "user_id": user_id, 
+            "first_name": first_name, 
+            "username": username, 
+            "joined_date": message.date, 
+            "bio_set": False
+        })
+
+    await users_col.update_one(
+        {"user_id": user_id},
+        {"$set": {"first_name": first_name, "username": username}},
+        upsert=True
+    )
+
+    not_joined = await check_forcesub(client, user_id)
+    if not_joined and not await is_admin(user_id):
+        buttons = []
+        for ch in not_joined:
+            clean_ch = ch.replace('@','').replace('-100','')
+            buttons.append([InlineKeyboardButton("Join Channel", url=f"https://t.me/{clean_ch}")])
+        buttons.append([InlineKeyboardButton("🔄 Try Again", callback_data="check_forcesub")])
+        await message.reply("⚠️ **Please join our update channels first to use this bot!**", reply_markup=InlineKeyboardMarkup(buttons))
+        return
+
+    await show_dashboard(message)
+
+# --- Dashboard View ---
+async def show_dashboard(message_or_query, edit=False):
+    if isinstance(message_or_query, CallbackQuery):
+        user_id = message_or_query.from_user.id
+        msg = message_or_query.message
+    else:
+        user_id = message_or_query.from_user.id
+        msg = message_or_query
+
+    acc_count = await accounts_col.count_documents({"user_id": user_id})
+    ad_data = await ads_col.find_one({"user_id": user_id})
+    settings = await settings_col.find_one({"user_id": user_id}) or {"interval": 300, "ad_status": "Stopped ⛔", "auto_reply": False}
+    
+    service_status = "Set ✅" if ad_data else "Not set ❌"
+    ad_status = settings.get("ad_status", "Stopped ⛔")
+    interval = settings.get("interval", 300)
+    
+    dash_pic, text_template = await get_dashboard_config()
+
+    try:
+        text = text_template.format(
+            acc_count=acc_count,
+            service_status=service_status,
+            ad_status=ad_status,
+            interval=interval
+        )
+    except Exception:
+        text = text_template
+
+    btn_layout = [
+        [InlineKeyboardButton("👤 Manage Accounts", callback_data="manage_accounts"), InlineKeyboardButton("📢 Set Advertisement", callback_data="set_ad")],
+        [InlineKeyboardButton("⏰ Interval & Delay", callback_data="set_interval")],
+        [InlineKeyboardButton("👋 Set Welcome Message", callback_data="set_welcome")],
+        [InlineKeyboardButton("✏️ Change Profile Name", callback_data="change_profile_name")],
+        [InlineKeyboardButton("🖼️ Change Profile Photo", callback_data="change_profile_photo")],
+        [InlineKeyboardButton("🤖 Auto Reply Settings", callback_data="auto_reply")],
+        [InlineKeyboardButton("▶️ Run Ads", callback_data="run_ads"), InlineKeyboardButton("⏹ Stop Ads", callback_data="stop_ads")],
+        [InlineKeyboardButton("ℹ️ About Bot", callback_data="about_bot")]
+    ]
+
+    if await is_admin(user_id):
+        btn_layout.append([InlineKeyboardButton("👑 Admin Panel", callback_data="open_admin_panel")])
+
+    keyboard = InlineKeyboardMarkup(btn_layout)
+
+    if edit:
+        try:
+            await msg.edit_media(
+                media=InputMediaPhoto(media=dash_pic, caption=text),
+                reply_markup=keyboard
+            )
+        except Exception:
+            await msg.edit_text(text, reply_markup=keyboard)
+    else:
+        try:
+            await msg.reply_photo(photo=dash_pic, caption=text, reply_markup=keyboard)
+        except Exception:
+            await msg.reply(text, reply_markup=keyboard)
+
+@bot.on_callback_query(filters.regex("check_forcesub"))
+async def check_forcesub_cb(client, callback: CallbackQuery):
+    not_joined = await check_forcesub(client, callback.from_user.id)
+    if not_joined:
+        await callback.answer("❌ You still haven't joined all required channels!", show_alert=True)
+    else:
+        await callback.answer("✅ Verified successfully!")
+        await show_dashboard(callback, edit=True)
+
+# --- Manage Accounts Flow ---
+@bot.on_callback_query(filters.regex("manage_accounts"))
+async def manage_accounts_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=20)
+    
+    if not accounts:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Add Account", callback_data="add_account")],
+            [InlineKeyboardButton("🔙 Back", callback_data="back_home")]
+        ])
+        await callback.message.edit_caption(caption="📋 **Your Accounts:**\n\nYou haven't added any Telegram accounts yet.", reply_markup=keyboard)
+        return
+
+    keyboard_buttons = []
+    for acc in accounts:
+        keyboard_buttons.append([InlineKeyboardButton(f"📱 {acc['phone']} (❌ Remove)", callback_data=f"rem_acc_{acc['phone']}")])
+    
+    keyboard_buttons.append([InlineKeyboardButton("➕ Add Another Account", callback_data="add_account")])
+    keyboard_buttons.append([InlineKeyboardButton("🔙 Back", callback_data="back_home")])
+    
+    await callback.message.edit_caption(caption="📋 **Your Hosted Accounts:**\nClick on any account below to remove it:", reply_markup=InlineKeyboardMarkup(keyboard_buttons))
+
+@bot.on_callback_query(filters.regex(r"^rem_acc_"))
+async def remove_account_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    phone = callback.data.replace("rem_acc_", "")
+    
+    await accounts_col.delete_one({"user_id": user_id, "phone": phone})
+    
+    if user_id in active_workers:
+        active_workers[user_id].cancel()
+        del active_workers[user_id]
+        await settings_col.update_one({"user_id": user_id}, {"$set": {"ad_status": "Stopped ⛔"}}, upsert=True)
+        
+    await callback.answer(f"✅ Account {phone} removed successfully!", show_alert=True)
+    await manage_accounts_cb(client, callback)
+
+@bot.on_callback_query(filters.regex("add_account"))
+async def add_account_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    acc_count = await accounts_col.count_documents({"user_id": user_id})
+    if acc_count >= 20:
+        await callback.answer("⚠️ Maximum account limit (20) reached!", show_alert=True)
+        return
+    temp_sessions[user_id] = {"step": "waiting_phone"}
+    await callback.message.reply("Send your phone number with country code.\nExample: `+919876543210`")
+
+# --- Set Welcome Setup ---
+@bot.on_callback_query(filters.regex("set_welcome"))
+async def set_welcome_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    temp_sessions[user_id] = {"step": "waiting_welcome_msg"}
+    instruction = (
+        "👋 **Set Custom Welcome Message**\n\n"
+        "Send welcome **text**, **photo**, or **video** for your hosted accounts DM.\n\n"
+        "💡 **To add a button link, use format:**\n"
+        "`Text Message | Button Name | https://yourlink.com`"
+    )
+    await callback.message.reply(instruction)
+
+# Unified Text/Media Router
+@bot.on_message(filters.private & (filters.text | filters.photo | filters.video))
+async def unified_text_handler(client, message: Message):
+    user_id = message.from_user.id
+
+    # Profile changes are applied only to the account selected by this user.
+    profile_session = temp_sessions.get(user_id, {})
+    profile_step = profile_session.get("step")
+
+    if profile_step == "waiting_profile_name":
+        new_name = (message.text or "").strip()
+        if not new_name:
+            await message.reply("❌ Please send a valid profile name.")
+            return
+        if len(new_name) > 64:
+            await message.reply("❌ Telegram profile name must be 64 characters or fewer.")
+            return
+        account_id = profile_session.get("account_id")
+        account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+        if not account:
+            temp_sessions.pop(user_id, None)
+            await message.reply("❌ Selected account was not found.")
+            return
+        userbot = Client(
+            f"profile_name_{user_id}_{str(account_id)}",
+            api_id=API_ID, api_hash=API_HASH,
+            session_string=account["session_string"], in_memory=True
+        )
+        try:
+            await userbot.start()
+            me = await userbot.get_me()
+            await userbot.invoke(UpdateProfile(first_name=new_name, last_name=me.last_name or ""))
+            temp_sessions.pop(user_id, None)
+            await message.reply("✅ Profile name updated successfully!")
+        except Exception as exc:
+            logger.exception("Profile name update failed for user %s", user_id)
+            await message.reply(f"❌ Profile name update failed: `{str(exc)[:250]}`")
+        finally:
+            try:
+                await userbot.stop()
+            except Exception:
+                pass
+        return
+
+    if profile_step == "waiting_profile_photo":
+        if not message.photo:
+            await message.reply("❌ Please send a photo.")
+            return
+        account_id = profile_session.get("account_id")
+        account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+        if not account:
+            temp_sessions.pop(user_id, None)
+            await message.reply("❌ Selected account was not found.")
+            return
+        userbot = Client(
+            f"profile_photo_{user_id}_{str(account_id)}",
+            api_id=API_ID, api_hash=API_HASH,
+            session_string=account["session_string"], in_memory=True
+        )
+        photo_path = f"/tmp/profile_{user_id}_{str(account_id)}.jpg"
+        try:
+            downloaded = await client.download_media(message, file_name=photo_path)
+            await userbot.start()
+            await userbot.set_profile_photo(photo=downloaded)
+            temp_sessions.pop(user_id, None)
+            await message.reply("✅ Profile photo updated successfully!")
+        except Exception as exc:
+            logger.exception("Profile photo update failed for user %s", user_id)
+            await message.reply(f"❌ Profile photo update failed: `{str(exc)[:250]}`")
+        finally:
+            try:
+                await userbot.stop()
+            except Exception:
+                pass
+            try:
+                if os.path.exists(photo_path):
+                    os.remove(photo_path)
+            except Exception:
+                pass
+        return
+    
+    if user_id in admin_states:
+        state = admin_states[user_id]
+        del admin_states[user_id]
+        
+        if state == "wait_dash_pic":
+            pic_media = message.photo.file_id if message.photo else (message.text.strip() if message.text else None)
+            if pic_media:
+                await settings_col.update_one({"type": "bot_config"}, {"$set": {"dashboard_pic": pic_media}}, upsert=True)
+                await message.reply("✅ **Dashboard Photo Updated Successfully!**")
+            else:
+                await message.reply("❌ Invalid input!")
+            return
+
+        elif state == "wait_dash_text":
+            if message.text:
+                await settings_col.update_one({"type": "bot_config"}, {"$set": {"dashboard_text": message.text}}, upsert=True)
+                await message.reply("✅ **Dashboard Text Updated Successfully!**")
+            return
+
+        elif state == "wait_global_text":
+            if message.text:
+                global_text = message.text.strip()
+                await settings_col.update_one(
+                    {"type": "global_text"},
+                    {"$set": {"type": "global_text", "text": global_text}},
+                    upsert=True
+                )
+                await message.reply("✅ Global text saved. It will be used for profile bio, welcome message, and auto-reply across hosted accounts.")
+            else:
+                await message.reply("❌ Please send plain text.")
+            return
+
+        elif state == "wait_add_admin":
+            try:
+                new_admin_id = int(message.text.strip())
+                await admins_col.update_one({"user_id": new_admin_id}, {"$set": {"user_id": new_admin_id}}, upsert=True)
+                await message.reply("✅ Admin added successfully!")
+            except Exception as e:
+                await message.reply(f"❌ Error: {e}")
+            return
+        elif state == "wait_rem_admin":
+            try:
+                rem_id = int(message.text.strip())
+                await admins_col.delete_one({"user_id": rem_id})
+                await message.reply("✅ Admin removed successfully!")
+            except Exception as e:
+                await message.reply(f"❌ Error: {e}")
+            return
+        elif state == "wait_add_fsub":
+            ch = message.text.strip()
+            await forcesub_col.update_one({"channel": ch}, {"$set": {"channel": ch}}, upsert=True)
+            await message.reply("✅ Force Sub channel added successfully!")
+            return
+        elif state == "wait_rem_fsub":
+            ch = message.text.strip()
+            await forcesub_col.delete_one({"channel": ch})
+            await message.reply("✅ Force Sub channel removed successfully!")
+            return
+        elif state == "wait_broadcast":
+            bc_text = message.text
+            users = await users_col.find().to_list(length=50000)
+            success, failed = 0, 0
+            status_msg = await message.reply("Broadcast Started...")
+            for u in users:
+                try:
+                    await client.send_message(u["user_id"], bc_text)
+                    success += 1
+                    await asyncio.sleep(0.1)
+                except:
+                    failed += 1
+            await status_msg.edit_text(f"✅ **Broadcast Completed!**\n\nSuccess: `{success}`\nFailed: `{failed}`")
+            return
+
+    if user_id not in temp_sessions:
+        return
+    
+    state = temp_sessions[user_id]
+    
+    if state["step"] == "waiting_custom_interval":
+        try:
+            seconds = int(message.text.strip())
+            if seconds < 10:
+                await message.reply("⚠️ Interval must be at least 10 seconds!")
+                return
+            await settings_col.update_one({"user_id": user_id}, {"$set": {"interval": seconds}}, upsert=True)
+            del temp_sessions[user_id]
+            await message.reply(f"✅ **Interval updated to `{seconds}` seconds!**")
+            await show_dashboard(message)
+        except ValueError:
+            await message.reply("❌ Invalid number! Please send seconds as digits (e.g. `300`).")
+        return
+
+    if state["step"] == "waiting_welcome_msg":
+        raw_text = message.caption or message.text or ""
+        media_id = None
+        media_type = None
+        
+        if message.photo:
+            media_id = message.photo.file_id
+            media_type = "photo"
+        elif message.video:
+            media_id = message.video.file_id
+            media_type = "video"
+
+        btn_text, btn_url = None, None
+        if "|" in raw_text:
+            parts = [p.strip() for p in raw_text.split("|")]
+            w_text = parts[0]
+            if len(parts) >= 3:
+                btn_text = parts[1]
+                btn_url = parts[2]
+        else:
+            w_text = raw_text
+
+        await welcome_col.update_one(
+            {"user_id": user_id},
+            {"$set": {
+                "user_id": user_id,
+                "text": w_text,
+                "media_id": media_id,
+                "media_type": media_type,
+                "btn_text": btn_text,
+                "btn_url": btn_url
+            }},
+            upsert=True
+        )
+        del temp_sessions[user_id]
+        await message.reply("✅ **Welcome Message Saved Successfully!**")
+        await show_dashboard(message)
+        return
+
+    if state["step"] == "waiting_phone":
+        phone = message.text.strip()
+        state["phone"] = phone
+        try:
+            userbot = Client(f"temp_session_{user_id}", api_id=API_ID, api_hash=API_HASH, in_memory=True)
+            await userbot.connect()
+            sent_code = await userbot.send_code(phone)
+            state["userbot"] = userbot
+            state["phone_code_hash"] = sent_code.phone_code_hash
+            state["step"] = "waiting_otp"
+            logger.info(f"Userbot login OTP sent for phone {phone}")
+            await message.reply("OTP has been sent to your Telegram account.\n\nEnter OTP (e.g. 1 2 3 4 5):")
+        except Exception as e:
+            logger.error(f"Userbot login send_code error: {e}")
+            await message.reply(f"❌ Error: {str(e)}\nTry again /start")
+            del temp_sessions[user_id]
+            
+    elif state["step"] == "waiting_otp":
+        otp = message.text.strip().replace(" ", "")
+        userbot = state["userbot"]
+        phone = state["phone"]
+        hash_code = state["phone_code_hash"]
+        
+        try:
+            await userbot.sign_in(phone, hash_code, otp)
+            session_string = await userbot.export_session_string()
+            await accounts_col.insert_one({"user_id": user_id, "phone": phone, "session_string": session_string})
+            await userbot.disconnect()
+            del temp_sessions[user_id]
+            logger.info(f"Userbot successfully logged in and added for user {user_id} ({phone})")
+            
+            if user_id in active_workers:
+                try:
+                    active_workers[user_id].cancel()
+                except Exception:
+                    pass
+            task = asyncio.create_task(account_worker(bot, user_id))
+            active_workers[user_id] = task
+            
+            await message.reply("✅ Account Added Successfully!")
+            await show_dashboard(message)
+        except SessionPasswordNeeded:
+            state["step"] = "waiting_password"
+            await message.reply("Two-Step Verification detected.\n\nEnter your password:")
+        except Exception as e:
+            logger.error(f"Userbot sign_in OTP error: {e}")
+            await message.reply(f"❌ Error: {str(e)}\nStart over with /start")
+            del temp_sessions[user_id]
+
+    elif state["step"] == "waiting_password":
+        password = message.text.strip()
+        userbot = state["userbot"]
+        try:
+            await userbot.check_password(password)
+            session_string = await userbot.export_session_string()
+            await accounts_col.insert_one({"user_id": user_id, "phone": state["phone"], "session_string": session_string})
+            await userbot.disconnect()
+            del temp_sessions[user_id]
+            logger.info(f"Userbot successfully logged in with 2FA for user {user_id}")
+            
+            if user_id in active_workers:
+                try:
+                    active_workers[user_id].cancel()
+                except Exception:
+                    pass
+            task = asyncio.create_task(account_worker(bot, user_id))
+            active_workers[user_id] = task
+            
+            await message.reply("✅ Account Added Successfully with 2FA!")
+            await show_dashboard(message)
+        except Exception as e:
+            logger.error(f"Userbot 2FA password error: {e}")
+            await message.reply(f"❌ Password Error: {str(e)}\nStart over with /start")
+            del temp_sessions[user_id]
+
+    elif state["step"] == "waiting_ad_text":
+        ad_text = message.text
+        await ads_col.update_one({"user_id": user_id}, {"$set": {"text": ad_text}}, upsert=True)
+        del temp_sessions[user_id]
+        await message.reply("✅ Advertisement Saved Successfully!")
+        await show_dashboard(message)
+
+    elif state["step"] == "waiting_autoreply_text":
+        # Accept plain text, photo + caption, or video + caption.
+        ar_text = message.caption or message.text or ""
+        ar_media_id = None
+        ar_media_type = None
+
+        if message.photo:
+            ar_media_id = message.photo.file_id
+            ar_media_type = "photo"
+        elif message.video:
+            ar_media_id = message.video.file_id
+            ar_media_type = "video"
+
+        if not ar_text.strip() and not ar_media_id:
+            await message.reply("❌ Send text, or a photo/video with an optional caption.")
+            return
+
+        await settings_col.update_one(
+            {"user_id": user_id},
+            {"$set": {
+                "auto_reply_text": ar_text,
+                "auto_reply_media_id": ar_media_id,
+                "auto_reply_media_type": ar_media_type,
+                "auto_reply": True
+            }},
+            upsert=True
+        )
+        del temp_sessions[user_id]
+        await message.reply("✅ Auto Reply Enabled & Message Saved!")
+        if user_id not in active_workers or active_workers[user_id].done():
+            task = asyncio.create_task(account_worker(bot, user_id))
+            active_workers[user_id] = task
+        await show_dashboard(message)
+
+# --- Set Advertisement ---
+@bot.on_callback_query(filters.regex("set_ad"))
+async def set_ad_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    temp_sessions[user_id] = {"step": "waiting_ad_text"}
+    await callback.message.reply("Send advertisement text:")
+
+# --- Dashboard profile controls ---
+async def show_profile_account_picker(callback: CallbackQuery, action: str):
+    user_id = callback.from_user.id
+    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=20)
+    if not accounts:
+        await callback.answer("Add an account first.", show_alert=True)
+        return
+
+    if action == "name":
+        title = "✏️ **Select the account whose profile name you want to change:**"
+        prefix = "profname_"
+    else:
+        title = "🖼️ **Select the account whose profile photo you want to change:**"
+        prefix = "profphoto_"
+
+    rows = [[InlineKeyboardButton(
+        f"📱 {account.get('phone', 'Account')}",
+        callback_data=f"{prefix}{account['_id']}"
+    )] for account in accounts]
+    rows.append([InlineKeyboardButton("🔙 Back to Dashboard", callback_data="back_home")])
+    await callback.message.reply(title, reply_markup=InlineKeyboardMarkup(rows))
+    await callback.answer()
+
+
+@bot.on_callback_query(filters.regex(r"^change_profile_name$"))
+async def change_profile_name_menu(client, callback: CallbackQuery):
+    await show_profile_account_picker(callback, "name")
+
+
+@bot.on_callback_query(filters.regex(r"^change_profile_photo$"))
+async def change_profile_photo_menu(client, callback: CallbackQuery):
+    await show_profile_account_picker(callback, "photo")
+
+
+async def set_profile_wait_state(callback: CallbackQuery, step: str, prompt: str):
+    from bson import ObjectId
+    user_id = callback.from_user.id
+    try:
+        account_id = ObjectId(callback.data.split("_", 1)[1])
+    except Exception:
+        await callback.answer("Invalid account.", show_alert=True)
+        return
+    account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+    if not account:
+        await callback.answer("Account not found.", show_alert=True)
+        return
+    temp_sessions[user_id] = {"step": step, "account_id": account_id}
+    await callback.message.reply(prompt)
+    await callback.answer()
+
+
+@bot.on_callback_query(filters.regex(r"^profname_"))
+async def profile_name_callback(client, callback: CallbackQuery):
+    await set_profile_wait_state(callback, "waiting_profile_name", "✏️ Send the new profile name:")
+
+
+@bot.on_callback_query(filters.regex(r"^profphoto_"))
+async def profile_photo_callback(client, callback: CallbackQuery):
+    await set_profile_wait_state(callback, "waiting_profile_photo", "🖼️ Send the new profile photo:")
+
+
+# --- Interval & Delay Menu ---
+@bot.on_callback_query(filters.regex("set_interval"))
+async def set_interval_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    user_setting = await settings_col.find_one({"user_id": user_id})
+    current_sec = user_setting.get("interval", 300) if user_setting else 300
+
+    caption_text = (
+        "╰_╯ **SET BROADCAST CYCLE INTERVAL**\n\n"
+        f"**Current Interval:** `{current_sec} seconds`\n\n"
+        "**Recommended Intervals:**\n"
+        "• 300s - Aggressive (5 min) 🔴\n"
+        "• 600s - Safe & Balanced (10 min) 🟡\n"
+        "• 1200s - Conservative (20 min) 🟢\n\n"
+        "To set custom time interval click below or send a number (in seconds):\n\n"
+        "*(Note: using short time interval for broadcasting can get your Account on high risk.)*"
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("300s (5 Min)", callback_data="int_300"), InlineKeyboardButton("600s (10 Min)", callback_data="int_600")],
+        [InlineKeyboardButton("1200s (20 Min)", callback_data="int_1200"), InlineKeyboardButton("1800s (30 Min)", callback_data="int_1800")],
+        [InlineKeyboardButton("✏ Custom Time", callback_data="int_custom")],
+        [InlineKeyboardButton("🔙 Back", callback_data="back_home")]
+    ])
+    
+    try:
+        await callback.message.edit_caption(caption=caption_text, reply_markup=keyboard)
+    except Exception:
+        await callback.message.reply(caption_text, reply_markup=keyboard)
+
+@bot.on_callback_query(filters.regex(r"^int_"))
+async def save_interval_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    val = callback.data.split("_")[1]
+    
+    if val == "custom":
+        temp_sessions[user_id] = {"step": "waiting_custom_interval"}
+        await callback.message.reply("✏ **Send time interval in seconds:**\n(Example: Send `300` for 5 minutes)")
+        return
+
+    interval_sec = int(val)
+    await settings_col.update_one({"user_id": user_id}, {"$set": {"interval": interval_sec}}, upsert=True)
+    await callback.answer(f"✅ Interval set to {interval_sec} seconds!")
+    await show_dashboard(callback, edit=True)
+
+# --- Auto Reply Menu ---
+@bot.on_callback_query(filters.regex("auto_reply"))
+async def auto_reply_menu(client, callback: CallbackQuery):
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Enable 🟢", callback_data="ar_enable"), InlineKeyboardButton("Disable 🔴", callback_data="ar_disable")],
+        [InlineKeyboardButton("Edit Message 📝", callback_data="ar_edit")],
+        [InlineKeyboardButton("🔙 Back", callback_data="back_home")]
+    ])
+    await callback.message.edit_caption(caption="🤖 **Auto Reply Settings**\nConfigure automated response for incoming direct messages on your userbots.", reply_markup=keyboard)
+
+@bot.on_callback_query(filters.regex("ar_enable"))
+async def ar_enable_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    await settings_col.update_one({"user_id": user_id}, {"$set": {"auto_reply": True}}, upsert=True)
+    
+    if user_id not in active_workers or active_workers[user_id].done():
+        task = asyncio.create_task(account_worker(bot, user_id))
+        active_workers[user_id] = task
+
+    await callback.answer("✅ Auto Reply Enabled")
+    logger.info(f"Auto-reply enabled for user {user_id}")
+    await show_dashboard(callback, edit=True)
+
+@bot.on_callback_query(filters.regex("ar_disable"))
+async def ar_disable_cb(client, callback: CallbackQuery):
+    await settings_col.update_one({"user_id": callback.from_user.id}, {"$set": {"auto_reply": False}}, upsert=True)
+    await callback.answer("❌ Auto Reply Disabled")
+    logger.info(f"Auto-reply disabled for user {callback.from_user.id}")
+    await show_dashboard(callback, edit=True)
+
+@bot.on_callback_query(filters.regex("ar_edit"))
+async def ar_edit_cb(client, callback: CallbackQuery):
+    temp_sessions[callback.from_user.id] = {"step": "waiting_autoreply_text"}
+    await callback.message.reply(
+        "Send your auto-reply as:\n"
+        "• Text message, or\n"
+        "• Photo with caption, or\n"
+        "• Video with caption.\n\n"
+        "The media caption will be used as the auto-reply text."
+    )
+
+# --- Robust Account Worker with Fault Tolerance ---
+async def account_worker(bot_client, user_id):
+    """One campaign supervisor per user; every saved account gets its own worker."""
+    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=20)
+    if not accounts:
+        return
+    tasks = [asyncio.create_task(single_account_worker(bot_client, user_id, acc["_id"]))
+             for acc in accounts]
+    logger.info("Started %d account workers for user %s", len(tasks), user_id)
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def single_account_worker(bot_client, user_id, account_id):
+    log_msg = None
+    userbot = None
+    logger.info(f"Worker task initialized for user {user_id}, account {account_id}")
+    
+    while True:
+        try:
+            account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+            if not account:
+                logger.info(f"No accounts found for user {user_id}. Worker terminating.")
+                break
+                
+            if userbot is None or not userbot.is_connected:
+                userbot = Client(
+                    f"worker_{user_id}_{str(account_id)}", 
+                    session_string=account["session_string"], 
+                    api_id=API_ID, 
+                    api_hash=API_HASH, 
+                    in_memory=True
+                )
+                await userbot.start()
+                logger.info(f"Userbot connected successfully for user {user_id}")
+
+            user_db_data = await users_col.find_one({"user_id": user_id})
+            global_text_doc = await settings_col.find_one({"type": "global_text"})
+            global_text = (global_text_doc or {}).get("text", "")
+            desired_bio = global_text or "Free Auto ads via @adsmanage13_bot"
+            if user_db_data and account.get("bio_text_applied") != desired_bio:
+                try:
+                    await userbot.invoke(UpdateProfile(about=desired_bio[:70]))
+                    await accounts_col.update_one(
+                        {"_id": account_id},
+                        {"$set": {"bio_set": True, "bio_text_applied": desired_bio}}
+                    )
+                except Exception as bio_err:
+                    logger.error(f"Bio set error for user {user_id}: {bio_err}")
+
+            discovered_groups = set()
+
+            @userbot.on_message(filters.group)
+            async def live_group_harvester(client, message):
+                if message.chat:
+                    discovered_groups.add((message.chat.id, message.chat.title or "Unnamed Group"))
+
+            @userbot.on_message(filters.private & ~filters.me & ~filters.bot)
+            async def userbot_dm_handler(client, message):
+                try:
+                    sender_id = message.from_user.id
+                    userbot_me = await client.get_me()
+                    userbot_id = userbot_me.id
+
+                    welcomed = await welcomed_dms_col.find_one({"userbot_id": userbot_id, "sender_id": sender_id})
+                    
+                    if not welcomed:
+                        w_data = await welcome_col.find_one({"user_id": user_id}) or await welcome_col.find_one({"type": "default"})
+                        
+                        default_welcome_text = (
+                            f"👋 **Hello {message.from_user.first_name or 'User'}! Welcome.**\n\n"
+                            "🤖 This is an automated account managed via Ads Manager Bot."
+                        )
+                        
+                        welcome_text = global_text or (w_data.get("text", default_welcome_text) if w_data else default_welcome_text)
+                        media_id = w_data.get("media_id") if w_data else None
+                        media_type = w_data.get("media_type") if w_data else None
+                        custom_button_text = w_data.get("btn_text", "🚀 Open Bot") if w_data else "🚀 Open Bot"
+                        custom_button_url = w_data.get("btn_url") if w_data else None
+
+                        buttons = []
+                        if custom_button_url:
+                            buttons.append([InlineKeyboardButton(custom_button_text, url=custom_button_url)])
+                        
+                        keyboard = InlineKeyboardMarkup(buttons) if buttons else None
+
+                        if media_id and media_type == "photo":
+                            await message.reply_photo(photo=media_id, caption=welcome_text, reply_markup=keyboard)
+                        elif media_id and media_type == "video":
+                            await message.reply_video(video=media_id, caption=welcome_text, reply_markup=keyboard)
+                        else:
+                            await message.reply_text(welcome_text, reply_markup=keyboard)
+
+                        await welcomed_dms_col.insert_one({"userbot_id": userbot_id, "sender_id": sender_id})
+                        logger.info(f"Welcome message sent to DM sender {sender_id} by userbot {userbot_id}")
+                        return
+
+                    user_settings = await settings_col.find_one({"user_id": user_id})
+                    if global_text or (user_settings and user_settings.get("auto_reply", False)):
+                        ar_text = global_text or ((user_settings or {}).get("auto_reply_text") or "")
+                        ar_media_id = user_settings.get("auto_reply_media_id")
+                        ar_media_type = user_settings.get("auto_reply_media_type")
+
+                        if ar_media_id and ar_media_type == "photo":
+                            await message.reply_photo(photo=ar_media_id, caption=ar_text or None)
+                        elif ar_media_id and ar_media_type == "video":
+                            await message.reply_video(video=ar_media_id, caption=ar_text or None)
+                        elif ar_text:
+                            await message.reply_text(ar_text)
+
+                        if ar_text or ar_media_id:
+                            logger.info(f"Auto-reply triggered for userbot {userbot_id} to sender {sender_id}")
+                except Exception as e:
+                    logger.error(f"Userbot DM Handler Error for user {user_id}: {e}")
+
+            while True:
+                settings = await settings_col.find_one({"user_id": user_id})
+                if not settings:
+                    await asyncio.sleep(5)
+                    continue
+
+                ad_status = settings.get("ad_status", "Stopped ⛔")
+                
+                if ad_status != "Running 🚀":
+                    await asyncio.sleep(5)
+                    continue
+
+                if not log_msg:
+                    try:
+                        log_msg = await bot_client.send_message(user_id, f"🚀 **Ad Worker Initialized!**\nAccount: `{account.get('phone', 'Unknown')}`\nPreparing campaign logs...")
+                    except Exception:
+                        pass
+
+                ad = await ads_col.find_one({"user_id": user_id})
+                if not ad:
+                    if log_msg:
+                        try:
+                            await log_msg.edit_text("❌ **Error:** Advertisement text missing!")
+                        except Exception:
+                            pass
+                    await asyncio.sleep(10)
+                    continue
+
+                sent_count, failed_count = 0, 0
+                fetched_groups_info = ""
+                chat_ids_to_target = set()
+                
+                try:
+                    r = await userbot.invoke(GetDialogs(offset_date=0, offset_id=0, offset_peer=InputPeerEmpty(), limit=500, hash=0))
+                    for chat in r.chats:
+                        if hasattr(chat, "title") and (chat.__class__.__name__ in ["Chat", "Channel"]):
+                            if chat.__class__.__name__ == "Channel":
+                                if getattr(chat, "megagroup", False):
+                                    chat_ids_to_target.add((int(f"-100{chat.id}"), chat.title))
+                            else:
+                                chat_ids_to_target.add((int(f"-{chat.id}"), chat.title))
+                except Exception as raw_err:
+                    logger.error(f"Raw MTProto dialog fetch error for user {user_id}: {raw_err}")
+
+                for g_id, g_title in discovered_groups:
+                    chat_ids_to_target.add((g_id, g_title))
+
+                dialog_count = len(chat_ids_to_target)
+
+                if dialog_count == 0:
+                    if log_msg:
+                        try:
+                            await log_msg.edit_text("⏳ **Listening for active group chats...**")
+                        except Exception:
+                            pass
+                    await asyncio.sleep(20)
+                    continue
+
+                stopped_midway = False
+                for chat_id, chat_title in chat_ids_to_target:
+                    current_settings = await settings_col.find_one({"user_id": user_id})
+                    if not current_settings or current_settings.get("ad_status") != "Running 🚀":
+                        stopped_midway = True
+                        break
+
+                    try:
+                        await userbot.send_message(chat_id, ad["text"])
+                        sent_count += 1
+                        fetched_groups_info += f"\n• {chat_title} ➔ Sent ✅"
+                    except FloodWait as fw:
+                        logger.warning(f"FloodWait encountered for user {user_id}: sleeping {fw.value}s")
+                        await asyncio.sleep(fw.value)
+                        try:
+                            await userbot.send_message(chat_id, ad["text"])
+                            sent_count += 1
+                            fetched_groups_info += f"\n• {chat_title} ➔ Sent ✅"
+                        except Exception:
+                            failed_count += 1
+                            fetched_groups_info += f"\n• {chat_title} ➔ Failed ❌"
+                    except Exception:
+                        failed_count += 1
+                        fetched_groups_info += f"\n• {chat_title} ➔ Failed ❌"
+
+                    live_status_text = (
+                        f"📢 **Live Broadcasting In Progress...**\n\n"
+                        f"• Total Target Groups: `{dialog_count}`\n"
+                        f"• Successfully Sent: `{sent_count}` ✅\n"
+                        f"• Failed / Restricted: `{failed_count}` ❌\n\n"
+                        f"📋 **Live Send Logs:**\n"
+                        f"{fetched_groups_info[-2000:]}"
+                    )
+                    if log_msg:
+                        try:
+                            await log_msg.edit_text(live_status_text)
+                        except Exception:
+                            pass
+                    
+                    await asyncio.sleep(3)
+
+                if stopped_midway:
+                    if log_msg:
+                        try:
+                            await log_msg.edit_text("⛔ **Ad Campaign Stopped.**")
+                        except Exception:
+                            pass
+                    log_msg = None
+                    continue
+
+                cycle_summary_text = (
+                    f"📊 **Cycle Completed! Sleeping for Interval...**\n\n"
+                    f"• Total Groups: `{dialog_count}`\n"
+                    f"• Sent: `{sent_count}` ✅\n"
+                    f"• Failed: `{failed_count}` ❌\n\n"
+                    f"📋 **Final Logs:**\n"
+                    f"{fetched_groups_info[-2000:]}"
+                )
+                if log_msg:
+                    try:
+                        await log_msg.edit_text(cycle_summary_text)
+                    except Exception:
+                        pass
+                log_msg = None
+
+                interval_sec = settings.get("interval", 300)
+                elapsed = 0
+                while elapsed < interval_sec:
+                    await asyncio.sleep(5)
+                    elapsed += 5
+                    chk = await settings_col.find_one({"user_id": user_id})
+                    if not chk or chk.get("ad_status") != "Running 🚀":
+                        break
+
+        except Exception as worker_err:
+            logger.error(f"Worker crashed for user {user_id}: {worker_err}. Attempting auto-restart in 10 seconds...")
+            await asyncio.sleep(10)
+        finally:
+            if userbot:
+                try:
+                    await userbot.stop()
+                except Exception:
+                    pass
+                userbot = None
+
+@bot.on_callback_query(filters.regex("run_ads"))
+async def run_ads_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    ad = await ads_col.find_one({"user_id": user_id})
+    acc = await accounts_col.find_one({"user_id": user_id})
+    
+    if not ad or not acc:
+        await callback.answer("⚠️ Set ad & account first!", show_alert=True)
+        return
+        
+    await settings_col.update_one({"user_id": user_id}, {"$set": {"ad_status": "Running 🚀"}}, upsert=True)
+    if user_id in active_workers:
+        try:
+            active_workers[user_id].cancel()
+        except Exception:
+            pass
+
+    task = asyncio.create_task(account_worker(bot, user_id))
+    active_workers[user_id] = task
+    logger.info(f"Ads manually started for user {user_id}")
+    await callback.answer("🚀 Started!")
+    await show_dashboard(callback, edit=True)
+
+@bot.on_callback_query(filters.regex("stop_ads"))
+async def stop_ads_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    await settings_col.update_one({"user_id": user_id}, {"$set": {"ad_status": "Stopped ⛔"}}, upsert=True)
+    if user_id in active_workers:
+        try:
+            active_workers[user_id].cancel()
+        except Exception:
+            pass
+        del active_workers[user_id]
+    logger.info(f"Ads manually stopped for user {user_id}")
+    await callback.answer("⛔ Stopped!")
+    await show_dashboard(callback, edit=True)
+
+# --- About Bot Handler ---
+@bot.on_callback_query(filters.regex("about_bot"))
+async def about_cb(client, callback: CallbackQuery):
+    about_text = (
+        "🤖 **ABOUT ADS MANAGER BOT**\n\n"
+        "Welcome to the ultimate **Telegram Ads & Broadcast Manager Bot**! "
+        "Is bot ki madad se aap apne Multiple Telegram Accounts ko manage kar sakte hain "
+        "aur automated broadcasting & auto-reply features ka use kar sakte hain.\n\n"
+        "✨ **Key Features:**\n"
+        "• 📱 Multi-Account Hosting Support\n"
+        "• 📢 Automated Group Ads Broadcasting\n"
+        "• ⏱ Customizable Broadcast Intervals & Delays\n"
+        "• 👋 Custom Welcome Message & Buttons\n"
+        "• 🤖 Smart Auto Reply System\n"
+        "• 📊 Real-time Live Logs & Reports\n\n"
+        "👨‍💻 **Developer:** @PANDA_1125\n"
+        "💬 **Support & Inquiries:** Contact Developer for custom bot setups or help!\n\n"
+        "─── **Powered by @PANDA_1125** ───"
+    )
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("👨💻 Developer", url="https://t.me/PANDA_1125")],
+        [InlineKeyboardButton("🔙 Back", callback_data="back_home")]
+    ])
+    await callback.message.edit_caption(caption=about_text, reply_markup=keyboard)
+
+@bot.on_callback_query(filters.regex("back_home"))
+async def back_home_cb(client, callback: CallbackQuery):
+    await show_dashboard(callback, edit=True)
+
+# --- Admin Panel & User Accounts Feature ---
+@bot.on_callback_query(filters.regex("^open_admin_panel$"))
+async def open_admin_panel_cb(client, callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("Unauthorized!", show_alert=True)
+        return
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🖼 Set Photo", callback_data="adm_set_pic"), InlineKeyboardButton("📝 Edit Text", callback_data="adm_set_text")],
+        [InlineKeyboardButton("👑 Add Admin", callback_data="adm_add"), InlineKeyboardButton("❌ Remove Admin", callback_data="adm_rem")],
+        [InlineKeyboardButton("📋 Admin List", callback_data="adm_list"), InlineKeyboardButton("🔒 Add Force Sub", callback_data="fsub_add")],
+        [InlineKeyboardButton("🔓 Remove Force Sub", callback_data="fsub_rem"), InlineKeyboardButton("📋 Force Sub List", callback_data="fsub_list")],
+        [InlineKeyboardButton("👥 User Accounts", callback_data="adm_users_page_0"), InlineKeyboardButton("🚀 Restart & Run Ads All", callback_data="admin_run_ads_all")],
+        [InlineKeyboardButton("📢 Broadcast", callback_data="adm_bc"), InlineKeyboardButton("📊 Statistics", callback_data="adm_stats")],
+        [InlineKeyboardButton("📝 Set Global Text", callback_data="adm_global_text")],
+        [InlineKeyboardButton("🔙 Back to Dashboard", callback_data="back_home")]
+    ])
+    await callback.message.edit_caption(caption="👑 **Admin Control Panel**", reply_markup=keyboard)
+
+@bot.on_callback_query(filters.regex(r"^(adm_|fsub_|admin_run_ads_all|back_admin)"))
+async def admin_buttons_cb(client, callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("Unauthorized!", show_alert=True)
+        return
+        
+    data = callback.data
+    user_id = callback.from_user.id
+    
+    if data == "adm_global_text":
+        admin_states[user_id] = "wait_global_text"
+        current = await settings_col.find_one({"type": "global_text"})
+        current_text = current.get("text", "") if current else ""
+        await callback.message.reply(
+            "📝 Send the text to apply globally to hosted accounts' profile bio, welcome message, and auto-reply.\n"
+            "Send a new text any time to change it.\n\n"
+            f"Current text: {current_text or 'Not set'}"
+        )
+    elif data == "adm_set_pic":
+        admin_states[user_id] = "wait_dash_pic"
+        await callback.message.reply("Send photo OR direct photo URL to set as dashboard image:")
+    elif data == "adm_set_text":
+        admin_states[user_id] = "wait_dash_text"
+        instruction = (
+            "Send the new text for Dashboard.\n\n"
+            "You can use these placeholders to insert dynamic stats:\n"
+            "• `{acc_count}` - Number of hosted accounts\n"
+            "• `{service_status}` - Status of ad (Set/Not set)\n"
+            "• `{ad_status}` - Ad running status\n"
+            "• `{interval}` - Interval in seconds"
+        )
+        await callback.message.reply(instruction)
+    elif data == "adm_add":
+        admin_states[user_id] = "wait_add_admin"
+        await callback.message.reply("Send the Telegram User ID of the new admin:")
+    elif data == "adm_rem":
+        admin_states[user_id] = "wait_rem_admin"
+        await callback.message.reply("Send the Telegram User ID of the admin to remove:")
+    elif data == "adm_list":
+        admins = await admins_col.find().to_list(length=100)
+        text = f"📋 **Admin List:**\nPrimary Admin: `{PRIMARY_ADMIN_ID}`\n"
+        for a in admins:
+            text += f"- `{a['user_id']}`\n"
+        await callback.message.edit_caption(caption=text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="open_admin_panel")]]))
+    elif data == "admin_run_ads_all":
+        pipeline = [
+            {"$group": {"_id": "$user_id"}}
+        ]
+        hosted_user_ids = [doc["_id"] async for doc in accounts_col.aggregate(pipeline)]
+        
+        started_count = 0
+        for uid in hosted_user_ids:
+            ad = await ads_col.find_one({"user_id": uid})
+            if ad:
+                await settings_col.update_one({"user_id": uid}, {"$set": {"ad_status": "Running 🚀"}}, upsert=True)
+                if uid in active_workers:
+                    try:
+                        active_workers[uid].cancel()
+                    except Exception:
+                        pass
+                task = asyncio.create_task(account_worker(bot, uid))
+                active_workers[uid] = task
+                started_count += 1
+                
+        await callback.answer(f"🚀 Restarted & Running Ads for {started_count} users with accounts!", show_alert=True)
+    elif data.startswith("adm_users_page_"):
+        page = int(data.split("_")[-1])
+        limit = 5
+        
+        pipeline = [
+            {"$group": {"_id": "$user_id"}},
+            {"$skip": page * limit},
+            {"$limit": limit}
+        ]
+        hosted_user_cursor = accounts_col.aggregate(pipeline)
+        hosted_user_ids = [doc["_id"] async for doc in hosted_user_cursor]
+        
+        total_pipeline = [
+            {"$group": {"_id": "$user_id"}},
+            {"$count": "total"}
+        ]
+        total_cursor = await accounts_col.aggregate(total_pipeline).to_list(length=1)
+        total_users = total_cursor[0]["total"] if total_cursor else 0
+        
+        if not hosted_user_ids and page > 0:
+            page = 0
+            pipeline = [
+                {"$group": {"_id": "$user_id"}},
+                {"$skip": 0},
+                {"$limit": limit}
+            ]
+            hosted_user_ids = [doc["_id"] async for doc in accounts_col.aggregate(pipeline)]
+
+        text = f"👥 **Users With Hosted Accounts** (Page `{page + 1}` / `{(total_users + limit - 1) // limit or 1}`):\n\n"
+        
+        for uid in hosted_user_ids:
+            u = await users_col.find_one({"user_id": uid}) or {}
+            name = u.get("first_name", "User")
+            uname = u.get("username", "")
+            uname_str = f"@{uname}" if uname else "N/A"
+            
+            profile_link = f"[Click Here](tg://user?id={uid})"
+            
+            accs = await accounts_col.find({"user_id": uid}).to_list(length=20)
+            acc_count = len(accs)
+            
+            text += f"👤 User: {name}\n"
+            text += f"🆔 ID: `{uid}`\n"
+            text += f"📛 Username: {uname_str}\n"
+            text += f"🔗 Profile: {profile_link}\n"
+            
+            if accs:
+                text += "📱 Hosted Accounts:\n"
+                for acc in accs:
+                    text += f"• `{acc.get('phone')}`\n"
+            else:
+                text += "📱 Hosted Accounts: None\n"
+                
+            text += f"Total Accounts: `{acc_count}`\n\n"
+            
+        nav_buttons = []
+        if page > 0:
+            nav_buttons.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"adm_users_page_{page - 1}"))
+        if (page + 1) * limit < total_users:
+            nav_buttons.append(InlineKeyboardButton("Next ➡", callback_data=f"adm_users_page_{page + 1}"))
+            
+        keyboard_rows = []
+        if nav_buttons:
+            keyboard_rows.append(nav_buttons)
+        keyboard_rows.append([InlineKeyboardButton("🔙 Back to Admin Panel", callback_data="open_admin_panel")])
+        
+        await callback.message.edit_caption(caption=text, reply_markup=InlineKeyboardMarkup(keyboard_rows))
+    elif data == "fsub_add":
+        admin_states[user_id] = "wait_add_fsub"
+        await callback.message.reply("Send channel username or private ID (`@channel` or `-100xxx`):")
+    elif data == "fsub_rem":
+        admin_states[user_id] = "wait_rem_fsub"
+        await callback.message.reply("Send channel username or ID to remove:")
+    elif data == "fsub_list":
+        subs = await forcesub_col.find().to_list(length=100)
+        text = "📋 **Force Sub Channels:**\n"
+        for s in subs:
+            text += f"- `{s['channel']}`\n"
+        await callback.message.edit_caption(caption=text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="open_admin_panel")]]))
+    elif data == "adm_bc":
+        admin_states[user_id] = "wait_broadcast"
+        await callback.message.reply("Send the broadcast message:")
+    elif data == "adm_stats":
+        total_users = await users_col.count_documents({})
+        total_accs = await accounts_col.count_documents({})
+        text = f"📊 **Bot Statistics:**\n\nTotal Users: `{total_users}`\nHosted Accounts: `{total_accs}`"
+        await callback.message.edit_caption(caption=text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="open_admin_panel")]]))
+
+# --- Startup Worker Recovery Hook ---
+async def restore_active_workers():
+    """Start saved campaigns for every user with a hosted account and ad.
+
+    Called explicitly after bot.start(), so recovery does not depend on an
+    incoming Telegram update. A manual Stop remains effective until restart.
+    """
+    started = 0
+    skipped = 0
+    try:
+        cursor = accounts_col.aggregate([{"$group": {"_id": "$user_id"}}])
+        async for entry in cursor:
+            user_id = entry.get("_id")
+            if not isinstance(user_id, int):
+                skipped += 1
+                continue
+            ad = await ads_col.find_one({"user_id": user_id})
+            if not ad or not ad.get("text"):
+                skipped += 1
+                continue
+            task = active_workers.get(user_id)
+            if task is not None and not task.done():
+                continue
+            await settings_col.update_one(
+                {"user_id": user_id},
+                {"$set": {"ad_status": "Running 🚀"}},
+                upsert=True,
+            )
+            active_workers[user_id] = asyncio.create_task(account_worker(bot, user_id))
+            started += 1
+        logger.info("Startup auto-run: started %s campaigns, skipped %s users", started, skipped)
+    except Exception:
+        logger.exception("Error during startup auto-run recovery")
+
+
+# --- Main Entry Point ---
+async def main():
+    import threading
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+
+    print("Bot is starting...")
+    await bot.start()
+    try:
+        await restore_active_workers()
+        await idle()
+    finally:
+        for task in active_workers.values():
+            task.cancel()
+        if active_workers:
+            await asyncio.gather(*active_workers.values(), return_exceptions=True)
+        await bot.stop()
+
+
+if __name__ == "__main__":
+    asyncio.get_event_loop().run_until_complete(main())
